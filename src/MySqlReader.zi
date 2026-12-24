@@ -1,0 +1,67 @@
+// Reads a packet's payload: little-endian numbers, length-encoded numbers and strings, NUL-ended text.
+class MySqlReader {
+    Bytes data;
+    var int at = 0;
+
+    public constructor(Bytes data) { this.data = data; }
+
+    public fn atEnd(): bool { return this.at >= this.data.length(); }
+    public fn remaining(): int { return this.data.length() - this.at; }
+    public fn skip(int count): void { this.at = this.at + count; }
+
+    public fn byte(): int {
+        int b = this.data.get(this.at) as int;
+        this.at = this.at + 1;
+        return b;
+    }
+
+    public fn u16(): int {
+        int v = this.data.getUint16(this.at);
+        this.at = this.at + 2;
+        return v;
+    }
+
+    public fn u32(): int {
+        int v = this.data.getUint32(this.at);
+        this.at = this.at + 4;
+        return v;
+    }
+
+    public fn i64(): int {
+        int v = this.data.getInt64(this.at);
+        this.at = this.at + 8;
+        return v;
+    }
+
+    public fn take(int count): Bytes {
+        Bytes b = this.data.slice(this.at, this.at + count);
+        this.at = this.at + count;
+        return b;
+    }
+
+    public fn lengthInt(): int {
+        int first = this.byte();
+        if (first < 251) { return first; }
+        if (first == 252) { return this.u16(); }
+        if (first == 253) {
+            int v = (this.data.get(this.at) as int) | ((this.data.get(this.at + 1) as int) << 8) | ((this.data.get(this.at + 2) as int) << 16);
+            this.at = this.at + 3;
+            return v;
+        }
+        if (first == 254) { return this.i64(); }
+        return 0;
+    }
+
+    public fn lengthBytes(): Bytes { return this.take(this.lengthInt()); }
+
+    public fn nulText(): string {
+        int start = this.at;
+        while (this.at < this.data.length() && this.data.get(this.at) != 0) { this.at = this.at + 1; }
+        Bytes raw = this.data.slice(start, this.at);
+        this.at = this.at + 1;
+        match (raw.toString()) {
+            Ok(t) => { return t; },
+            Err(e) => { return ""; },
+        };
+    }
+}

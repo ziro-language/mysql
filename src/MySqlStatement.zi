@@ -1,0 +1,9 @@
+class MySqlStatement {
+    public int id;
+    public int parameters;
+
+    public constructor(int id, int parameters) {
+        this.id = id;
+        this.parameters = parameters;
+    }
+}

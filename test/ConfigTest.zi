@@ -1,0 +1,43 @@
+import MySqlConfig;
+import Std.Db.DbError;
+import Std.Test.{assert, assertEquals, fail};
+
+fn parsed(string url): MySqlConfig {
+    match (MySqlConfig::parse(url)) {
+        Ok(c) => { return c; },
+        Err(e) => { Panic::fail(e.message()); },
+    };
+}
+
+fn refusal(string url): string {
+    match (MySqlConfig::parse(url)) {
+        Ok(c) => { return "accepted"; },
+        Err(e) => { return e.message(); },
+    };
+}
+
+@Test
+fn readsEveryPart(): void {
+    MySqlConfig c = parsed("mysql://app:p%40ss%2F1@db.internal:3307/shop?ssl-mode=verify-identity&ssl-ca=%2Fetc%2Fca.pem");
+    assertEquals("db.internal", c.host);
+    assertEquals(3307, c.port);
+    assertEquals("app", c.user);
+    assertEquals("p@ss/1", c.password);
+    assertEquals("shop", c.database);
+    assertEquals("VERIFY_IDENTITY", c.sslMode);
+    assertEquals("/etc/ca.pem", c.sslCa);
+}
+
+@Test
+fn fillsInWhatIsLeftOut(): void {
+    MySqlConfig c = parsed("mysql://root@localhost");
+    assertEquals(3306, c.port);
+    assertEquals("", c.password);
+    assertEquals("", c.database);
+    assertEquals("PREFERRED", c.sslMode);
+}
+
+@Test
+fn refusesWhatItCannotUse(): void {
+    foreach (["postgres://a@b/c", "mysql://a@b:x/c", "mysql://a@/c", "mysql://a@b/c?ssl-mode=maybe"] as url) assert(refusal(url) != "accepted", url);
+}

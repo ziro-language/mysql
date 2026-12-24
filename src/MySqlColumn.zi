@@ -1,0 +1,46 @@
+import Std.Db.Column;
+
+class MySqlColumn {
+    public string name;
+    public string table;
+    public int type;
+    public int flags;
+    public int charset;
+
+    public constructor(string name, string table, int type, int flags, int charset) {
+        this.name = name;
+        this.table = table;
+        this.type = type;
+        this.flags = flags;
+        this.charset = charset;
+    }
+
+    public fn column(): Column { return new Column(this.name, this.table, MySqlColumn::typeName(this.type, this.charset), (this.flags & 1) == 0); }
+
+    static fn typeName(int t, int charset): string {
+        if (t == 1) { return "TINYINT"; }
+        if (t == 2) { return "SMALLINT"; }
+        if (t == 3) { return "INT"; }
+        if (t == 4) { return "FLOAT"; }
+        if (t == 5) { return "DOUBLE"; }
+        if (t == 7) { return "TIMESTAMP"; }
+        if (t == 8) { return "BIGINT"; }
+        if (t == 9) { return "MEDIUMINT"; }
+        if (t == 10) { return "DATE"; }
+        if (t == 11) { return "TIME"; }
+        if (t == 12) { return "DATETIME"; }
+        if (t == 13) { return "YEAR"; }
+        if (t == 16) { return "BIT"; }
+        if (t == 245) { return "JSON"; }
+        if (t == 0 || t == 246) { return "DECIMAL"; }
+        if (t == 247) { return "ENUM"; }
+        if (t == 248) { return "SET"; }
+        if (t >= 249 && t <= 252) {
+            if (charset == 63) { return "BLOB"; }
+            return "TEXT";
+        }
+        if (t == 255) { return "GEOMETRY"; }
+        if (charset == 63) { return "VARBINARY"; }
+        return "VARCHAR";
+    }
+}

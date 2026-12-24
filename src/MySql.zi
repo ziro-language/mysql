@@ -1,0 +1,28 @@
+import Std.Db.{Connection, Db, DbError};
+
+/// The MySQL (and MariaDB) driver for Std.Db, written in Ziro over a plain TCP connection.
+///
+/// ```zi
+/// Db db = try MySql::open("mysql://app:secret@127.0.0.1:3306/shop", maxConnections: 10);
+/// ```
+///
+/// The URL is mysql://user:password@host:port/database; the port defaults to 3306 and a name or password with
+/// special characters is percent-encoded. Logins with mysql_native_password and caching_sha2_password (MySQL 8's
+/// default) both work; without TLS, a first caching_sha2_password login sends the password encrypted with the
+/// server's RSA key. Text is utf8mb4. DATETIME and TIMESTAMP values are read and written as UTC.
+public class MySql {
+    /// A pool of up to maxConnections connections. One connection is made and closed right away, so a wrong address,
+    /// name or password is reported here rather than at the first query.
+    public static fn open(string url, int maxConnections = 10): Result<Db, DbError> {
+        MySqlConfig config = try MySqlConfig::parse(url);
+        MySqlConnection first = try MySqlConnection::connect(config);
+        first.close();
+        return Ok(new Db(fn() => MySql::connect(config), maxConnections));
+    }
+
+    /// One connection outside any pool, for tools and tests.
+    public static fn connect(MySqlConfig config): Result<Connection, DbError> {
+        MySqlConnection c = try MySqlConnection::connect(config);
+        return Ok(c);
+    }
+}

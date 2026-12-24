@@ -1,0 +1,10 @@
+[package]
+name = "mysql"
+version = "0.1.0"
+
+[compiler]
+requires = "0.4.0"
+
+[permissions]
+network = "connects to your MySQL or MariaDB server"
+files = "reads the certificate file that ssl-ca names"

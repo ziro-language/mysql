@@ -1,0 +1,112 @@
+import MySql;
+import Std.Db.{Db, DbError, Exec, Rows, Tx};
+import Std.Process.Process;
+import Std.Tasks.Group;
+import Std.Test.{assert, assertEquals, fail};
+import Std.Time.DateTime;
+
+// These need a server: MYSQL_URL names it. Without it they pass without doing anything.
+
+class Item {
+    public int id = 0;
+    public string name = "";
+    public decimal price = 0;
+    public bool active = false;
+    public string? note;
+    public DateTime made = DateTime::fromTimestamp(0);
+}
+
+fn withTable(string table, fn(Db): Result<void, Error> body): Result<void, Error> {
+    string? url = Process::env("MYSQL_URL");
+    if (url == null) return Ok();
+    Db db = try MySql::open(url, maxConnections: 3);
+    Exec dropped = try db.execute("DROP TABLE IF EXISTS zi_test_items");
+    Exec made = try db.execute("CREATE TABLE zi_test_items (id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(100) NOT NULL UNIQUE, price DECIMAL(12,2) NOT NULL, active BOOL NOT NULL, note TEXT NULL, made DATETIME(6) NOT NULL)");
+    Result<void, Error> done = body(db);
+    Exec gone = try db.execute("DROP TABLE zi_test_items");
+    return done;
+}
+
+fn insert(Db db, string name, decimal price, string? note): Result<Exec, DbError> {
+    DateTime now = DateTime::fromTimestamp(1766563200);
+    return db.execute("INSERT INTO zi_test_items (name, price, active, note, made) VALUES (${name}, ${price}, ${true}, ${note}, ${now})");
+}
+
+fn count(Db db): Result<int, Error> {
+    List<Item> all = try (try db.query("SELECT * FROM zi_test_items")).into<Item>();
+    return Ok(all.length());
+}
+
+@Test
+fn valuesComeBackAsTheyWent(): Result<void, Error> {
+    return withTable("items", fn(Db db) {
+        string name = "O'Reilly \"日本\" -- ;";
+        Exec e = try insert(db, name, 1234567.89, null);
+        assertEquals(1, e.affectedRows);
+        List<Item> rows = try (try db.query("SELECT * FROM zi_test_items WHERE name = ${name}")).into<Item>();
+        assertEquals(1, rows.length());
+        Item i = rows.get(0);
+        assertEquals(name, i.name);
+        assertEquals("1234567.89", i.price.toString());
+        assert(i.active);
+        assert(i.note == null);
+        assertEquals(1766563200, i.made.timestamp());
+        return Ok();
+    });
+}
+
+@Test
+fn longTextSurvives(): Result<void, Error> {
+    return withTable("items", fn(Db db) {
+        string text = "0123456789é".repeat(5000);
+        Exec e = try insert(db, "long", 1.00, text);
+        List<Item> rows = try (try db.query("SELECT * FROM zi_test_items")).into<Item>();
+        assertEquals(text, rows.get(0).note ?? "");
+        return Ok();
+    });
+}
+
+@Test
+fn aFailedTransactionLeavesNothing(): Result<void, Error> {
+    return withTable("items", fn(Db db) {
+        match (db.transaction(fn(Tx tx) {
+            Exec one = try tx.execute("INSERT INTO zi_test_items (name, price, active, made) VALUES (${"a"}, ${1}, ${true}, NOW())");
+            Exec two = try tx.execute("INSERT INTO zi_test_items (name, price, active, made) VALUES (${"a"}, ${2}, ${true}, NOW())");
+            return Ok();
+        })) {
+            Ok => { fail("the second insert repeats a unique name"); },
+            Err(e) => { assert(e.message().contains("Duplicate"), e.message()); },
+        };
+        assertEquals(0, try count(db));
+        return Ok();
+    });
+}
+
+@Test
+fn moreTasksThanConnectionsWaitTheirTurn(): Result<void, Error> {
+    return withTable("items", fn(Db db) {
+        List<Task<int>> tasks = [];
+        foreach (0..12 as i) tasks.push(spawn addOne(db, i));
+        var int added = 0;
+        foreach (tasks as t) added = added + (try t.wait());
+        assertEquals(12, added);
+        assertEquals(12, try count(db));
+        return Ok();
+    });
+}
+
+fn addOne(Db db, int i): Result<int, Error> {
+    Exec e = try insert(db, "task " + i.toString(), 0.50, "n");
+    return Ok(e.affectedRows);
+}
+
+@Test
+fn aWrongPasswordIsReportedAtOnce(): void {
+    string? url = Process::env("MYSQL_URL");
+    if (url == null) return;
+    int at = url.byteIndexOf("@");
+    match (MySql::open("mysql://nobody:wrong" + url.byteSlice(at, url.byteLength()))) {
+        Ok(db) => { fail("logged in with a wrong password"); },
+        Err(e) => { assert(e.message() != ""); },
+    };
+}

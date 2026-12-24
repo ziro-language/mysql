@@ -1,0 +1,134 @@
+import Std.Db.DbError;
+import Std.Io.ByteBuffer;
+
+/// Where and how to connect, read from a mysql:// URL.
+public class MySqlConfig {
+    public string host;
+    public int port;
+    public string user;
+    public string password;
+    public string database;
+    /// MySQL's ssl-mode: DISABLED, PREFERRED (the default: TLS when the server offers it, without checking its
+    /// certificate), REQUIRED (TLS or fail, certificate not checked), VERIFY_CA (the certificate checked against the
+    /// roots) or VERIFY_IDENTITY (and against the host name).
+    public string sslMode;
+    /// For VERIFY_CA and VERIFY_IDENTITY: a PEM file of the roots to trust (ssl-ca=), else the system's roots.
+    public string sslCa;
+
+    public constructor(string host, int port, string user, string password, string database, string sslMode, string sslCa) {
+        this.host = host;
+        this.port = port;
+        this.user = user;
+        this.password = password;
+        this.database = database;
+        this.sslMode = sslMode;
+        this.sslCa = sslCa;
+    }
+
+    public static fn parse(string url): Result<MySqlConfig, DbError> {
+        if (!url.startsWith("mysql://")) { return Err(DbError::connection("a MySQL URL starts with mysql://")); }
+        var string rest = url.byteSlice(8, url.byteLength());
+        var string user = "";
+        var string password = "";
+        int at = MySqlConfig::lastIndex(rest, 64);
+        if (at >= 0) {
+            string credentials = rest.byteSlice(0, at);
+            rest = rest.byteSlice(at + 1, rest.byteLength());
+            int colon = MySqlConfig::firstIndex(credentials, 58);
+            if (colon >= 0) {
+                user = MySqlConfig::decode(credentials.byteSlice(0, colon));
+                password = MySqlConfig::decode(credentials.byteSlice(colon + 1, credentials.byteLength()));
+            } else {
+                user = MySqlConfig::decode(credentials);
+            }
+        }
+        var string sslMode = "PREFERRED";
+        var string sslCa = "";
+        int question = MySqlConfig::firstIndex(rest, 63);
+        if (question >= 0) {
+            foreach (rest.byteSlice(question + 1, rest.byteLength()).split("&") as pair) {
+                int eq = MySqlConfig::firstIndex(pair, 61);
+                if (eq < 0) { continue; }
+                string key = pair.byteSlice(0, eq).toLower().replace("_", "-");
+                string value = MySqlConfig::decode(pair.byteSlice(eq + 1, pair.byteLength()));
+                if (key == "ssl-mode" || key == "sslmode") {
+                    string mode = value.toUpper().replace("-", "_");
+                    if (mode != "DISABLED" && mode != "PREFERRED" && mode != "REQUIRED" && mode != "VERIFY_CA" && mode != "VERIFY_IDENTITY") {
+                        return Err(DbError::connection("ssl-mode must be DISABLED, PREFERRED, REQUIRED, VERIFY_CA or VERIFY_IDENTITY"));
+                    }
+                    sslMode = mode;
+                } else if (key == "ssl-ca") {
+                    sslCa = value;
+                }
+            }
+            rest = rest.byteSlice(0, question);
+        }
+        var string database = "";
+        int slash = MySqlConfig::firstIndex(rest, 47);
+        if (slash >= 0) {
+            database = MySqlConfig::decode(rest.byteSlice(slash + 1, rest.byteLength()));
+            rest = rest.byteSlice(0, slash);
+        }
+        var string host = rest;
+        var int port = 3306;
+        int colon = MySqlConfig::firstIndex(rest, 58);
+        if (colon >= 0) {
+            host = rest.byteSlice(0, colon);
+            match (Int::parse(rest.byteSlice(colon + 1, rest.byteLength()))) {
+                Ok(p) => { port = p; },
+                Err(e) => { return Err(DbError::connection("the port in the MySQL URL is not a number")); },
+            };
+        }
+        if (host == "") { return Err(DbError::connection("the MySQL URL names no host")); }
+        return Ok(new MySqlConfig(host, port, user, password, database, sslMode, sslCa));
+    }
+
+    static fn firstIndex(string s, int b): int {
+        var int i = 0;
+        while (i < s.byteLength()) {
+            if (s.byteAt(i) == b) { return i; }
+            i = i + 1;
+        }
+        return -1;
+    }
+
+    static fn lastIndex(string s, int b): int {
+        var int i = s.byteLength() - 1;
+        while (i >= 0) {
+            if (s.byteAt(i) == b) { return i; }
+            i = i - 1;
+        }
+        return -1;
+    }
+
+    // %XX sequences turned back into bytes.
+    static fn decode(string s): string {
+        ByteBuffer out = new ByteBuffer();
+        var int i = 0;
+        while (i < s.byteLength()) {
+            int b = s.byteAt(i);
+            if (b == 37 && i + 2 < s.byteLength()) {
+                int hi = MySqlConfig::hexValue(s.byteAt(i + 1));
+                int lo = MySqlConfig::hexValue(s.byteAt(i + 2));
+                if (hi >= 0 && lo >= 0) {
+                    out.push((hi * 16 + lo) as uint8);
+                    i = i + 3;
+                    continue;
+                }
+            }
+            out.push(b as uint8);
+            i = i + 1;
+        }
+        match (out.toBytes().toString()) {
+            Ok(t) => { return t; },
+            Err(e) => { return s; },
+        };
+    }
+
+    static fn hexValue(int b): int {
+        if (b >= 48 && b <= 57) { return b - 48; }
+        if (b >= 65 && b <= 70) { return b - 55; }
+        if (b >= 97 && b <= 102) { return b - 87; }
+        return -1;
+    }
+}

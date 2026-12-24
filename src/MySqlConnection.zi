@@ -1,0 +1,715 @@
+import Std.Crypto.{Rsa, Sha1, Sha256, TrustStore};
+import Std.Db.{Column, Connection, DbError, Exec, Row, Rows, Sql};
+import Std.Io.{ByteBuffer, File};
+import Std.Net.{ByteStream, TcpStream};
+import Std.Reflect.{Value, ValueKind};
+import Std.Time.{Date, DateTime};
+import Std.Tls.{TlsConfig, TlsStream};
+
+// One connection speaking the MySQL client/server protocol. Every statement with values goes through a prepared
+// statement (kept per connection for reuse), so values travel in the binary protocol and never inside the text.
+class MySqlConnection implements Connection {
+    TcpStream socket;
+    // The socket, or TLS over it once the server agreed.
+    var ByteStream stream;
+    var bool secure = false;
+    MySqlConfig config;
+    Bytes buffer = new Bytes(65536);
+    var int filled = 0;
+    var int position = 0;
+    var int sequence = 0;
+    var bool alive = true;
+    Map<string, MySqlStatement> statements = new Map<string, MySqlStatement>();
+
+    constructor(TcpStream socket, MySqlConfig config) {
+        this.socket = socket;
+        this.stream = socket;
+        this.config = config;
+    }
+
+    public static fn connect(MySqlConfig config): Result<MySqlConnection, DbError> {
+        var TcpStream? opened = null;
+        match (TcpStream::connect(config.host, config.port)) {
+            Ok(s) => { opened = s; },
+            Err(e) => {
+                return Err(DbError::connection("cannot connect to MySQL at " + config.host + ":" + config.port.toString() + ": " + e.message()));
+            },
+        };
+        if (opened == null) { return Err(DbError::connection("cannot connect to MySQL")); }
+        MySqlConnection c = new MySqlConnection(opened, config);
+        match (c.handshake()) {
+            Ok => { return Ok(c); },
+            Err(e) => {
+                c.close();
+                return Err(e);
+            },
+        };
+    }
+
+    public fn isOpen(): bool { return this.alive; }
+
+    public fn close(): void {
+        if (this.alive) {
+            this.sequence = 0;
+            ByteBuffer quit = new ByteBuffer();
+            quit.push(1);
+            match (this.writePacket(quit.toBytes())) { Ok => {}, Err(ignored) => {}, };
+        }
+        this.alive = false;
+        this.stream.close();
+    }
+
+    public fn command(string text): Result<void, DbError> {
+        this.sequence = 0;
+        ByteBuffer p = new ByteBuffer();
+        p.push(3);
+        p.pushText(text);
+        try this.writePacket(p.toBytes());
+        Bytes answer = try this.readPacket();
+        if (answer.get(0) == 255) { return Err(MySqlConnection::errorOf(answer)); }
+        if (answer.get(0) != 0) {
+            // A statement that gave rows: read and drop them.
+            MySqlReader r = new MySqlReader(answer);
+            int count = r.lengthInt();
+            try this.readColumns(count);
+            try this.readTextRowsAway();
+        }
+        return Ok();
+    }
+
+    public fn query(Sql sql): Result<Rows, DbError> {
+        MySqlStatement s = try this.prepared(sql);
+        try this.sendExecute(s, sql);
+        Bytes first = try this.readPacket();
+        if (first.get(0) == 255) { return Err(MySqlConnection::errorOf(first)); }
+        if (first.get(0) == 0) { return Ok(new Rows([], [])); }
+        MySqlReader r = new MySqlReader(first);
+        List<MySqlColumn> columns = try this.readColumns(r.lengthInt());
+        List<Column> heads = [];
+        foreach (columns as c) { heads.push(c.column()); }
+        List<Row> rows = [];
+        while (true) {
+            Bytes p = try this.readPacket();
+            if (MySqlConnection::isEof(p)) { break; }
+            if (p.get(0) == 255) { return Err(MySqlConnection::errorOf(p)); }
+            List<Value> values = try MySqlConnection::binaryRow(p, columns);
+            rows.push(new Row(heads, values));
+        }
+        return Ok(new Rows(heads, rows));
+    }
+
+    public fn execute(Sql sql): Result<Exec, DbError> {
+        MySqlStatement s = try this.prepared(sql);
+        try this.sendExecute(s, sql);
+        Bytes first = try this.readPacket();
+        if (first.get(0) == 255) { return Err(MySqlConnection::errorOf(first)); }
+        if (first.get(0) == 0) {
+            MySqlReader r = new MySqlReader(first);
+            r.skip(1);
+            int affected = r.lengthInt();
+            int lastId = r.lengthInt();
+            return Ok(new Exec(affected, lastId));
+        }
+        // It gave rows after all: read past them.
+        MySqlReader r = new MySqlReader(first);
+        try this.readColumns(r.lengthInt());
+        while (true) {
+            Bytes p = try this.readPacket();
+            if (MySqlConnection::isEof(p)) { break; }
+            if (p.get(0) == 255) { return Err(MySqlConnection::errorOf(p)); }
+        }
+        return Ok(new Exec(0, 0));
+    }
+
+    // ---- login ----
+
+    fn handshake(): Result<void, DbError> {
+        Bytes greeting = try this.readPacket();
+        if (greeting.get(0) == 255) { return Err(MySqlConnection::errorOf(greeting)); }
+        MySqlReader r = new MySqlReader(greeting);
+        int protocol = r.byte();
+        if (protocol != 10) { return Err(DbError::connection("the server speaks MySQL protocol " + protocol.toString() + ", not 10")); }
+        r.nulText();
+        r.skip(4);
+        ByteBuffer scramble = new ByteBuffer();
+        scramble.pushBytes(r.take(8));
+        r.skip(1);
+        var int serverCaps = r.u16();
+        var string plugin = "mysql_native_password";
+        if (!r.atEnd()) {
+            r.skip(1);
+            r.skip(2);
+            serverCaps = serverCaps | (r.u16() << 16);
+            int authLength = r.byte();
+            r.skip(10);
+            int more = Int::max(13, authLength - 8);
+            Bytes rest = r.take(Int::min(more, r.remaining()));
+            scramble.pushRange(rest, 0, Int::min(12, rest.length()));
+            if (!r.atEnd()) { plugin = r.nulText(); }
+        }
+        // LONG_PASSWORD, FOUND_ROWS, LONG_FLAG, PROTOCOL_41, TRANSACTIONS, SECURE_CONNECTION, MULTI_RESULTS,
+        // PLUGIN_AUTH, PLUGIN_AUTH_LENENC_CLIENT_DATA, and CONNECT_WITH_DB when a database is named.
+        var int caps = 1 | 2 | 4 | 512 | 8192 | 32768 | 131072 | 524288 | 2097152;
+        if (this.config.database != "") { caps = caps | 8; }
+        caps = caps & serverCaps;
+        var Bytes salt = scramble.toBytes();
+        string mode = this.config.sslMode;
+        bool serverTls = (serverCaps & 2048) != 0;
+        if (mode != "DISABLED" && mode != "PREFERRED" && !serverTls) {
+            return Err(DbError::connection("ssl-mode=" + mode + " but the server does not offer TLS"));
+        }
+        if (mode != "DISABLED" && serverTls) {
+            // SSLRequest: the capabilities with CLIENT_SSL, then TLS, then the login inside it (its sequence goes on).
+            caps = caps | 2048;
+            ByteBuffer request = new ByteBuffer();
+            MySqlConnection::putUint32(request, caps);
+            MySqlConnection::putUint32(request, 16777216);
+            request.push(45);
+            var int zero = 0;
+            while (zero < 23) {
+                request.push(0);
+                zero = zero + 1;
+            }
+            try this.writePacket(request.toBytes());
+            TlsConfig tls = try this.tlsConfig(mode);
+            match (TlsStream::client(this.socket, this.config.host, tls)) {
+                Ok(t) => {
+                    this.stream = t;
+                    this.secure = true;
+                },
+                Err(e) => { return Err(this.broken("the TLS handshake with the server failed: " + e.message())); },
+            };
+        }
+        ByteBuffer reply = new ByteBuffer();
+        MySqlConnection::putUint32(reply, caps);
+        MySqlConnection::putUint32(reply, 16777216);
+        reply.push(45);
+        var int z = 0;
+        while (z < 23) {
+            reply.push(0);
+            z = z + 1;
+        }
+        reply.pushText(this.config.user);
+        reply.push(0);
+        Bytes answer = MySqlConnection::authAnswer(plugin, this.config.password, salt);
+        MySqlConnection::putLengthInt(reply, answer.length());
+        reply.pushBytes(answer);
+        if (this.config.database != "") {
+            reply.pushText(this.config.database);
+            reply.push(0);
+        }
+        reply.pushText(plugin);
+        reply.push(0);
+        try this.writePacket(reply.toBytes());
+        while (true) {
+            Bytes p = try this.readPacket();
+            int head = p.get(0) as int;
+            if (head == 0) { return Ok(); }
+            if (head == 255) { return Err(MySqlConnection::errorOf(p)); }
+            if (head == 254) {
+                // The server asks for another login method.
+                MySqlReader sw = new MySqlReader(p);
+                sw.skip(1);
+                plugin = sw.nulText();
+                Bytes data = sw.take(sw.remaining());
+                salt = data.slice(0, Int::min(20, data.length()));
+                try this.writePacket(MySqlConnection::authAnswer(plugin, this.config.password, salt));
+            } else if (head == 1 && p.length() >= 2 && plugin == "caching_sha2_password") {
+                int state = p.get(1) as int;
+                if (state == 4 && this.secure) {
+                    // Full login over TLS: the password itself, ended with a zero byte.
+                    try this.writePacket(Bytes::of(this.config.password + "\u{0}"));
+                } else if (state == 4) {
+                    // Full login: without TLS the password goes encrypted with the server's RSA key.
+                    ByteBuffer ask = new ByteBuffer();
+                    ask.push(2);
+                    try this.writePacket(ask.toBytes());
+                    Bytes keyPacket = try this.readPacket();
+                    if (keyPacket.get(0) == 255) { return Err(MySqlConnection::errorOf(keyPacket)); }
+                    string pem = MySqlConnection::text(keyPacket.slice(1, keyPacket.length()));
+                    Bytes secret = Bytes::of(this.config.password + "\u{0}");
+                    var int i = 0;
+                    while (i < secret.length()) {
+                        secret.set(i, ((secret.get(i) as int) ^ (salt.get(i % salt.length()) as int)) as uint8);
+                        i = i + 1;
+                    }
+                    match (Rsa::encryptOaep(pem, secret)) {
+                        Ok(sealed) => { try this.writePacket(sealed); },
+                        Err(e) => { return Err(DbError::connection("cannot encrypt the password: " + e.message())); },
+                    };
+                }
+                // State 3 means the fast login worked; the OK packet follows.
+            } else {
+                return Err(DbError::connection("the server answered the login in an unexpected way"));
+            }
+        }
+    }
+
+    fn tlsConfig(string mode): Result<TlsConfig, DbError> {
+        if (mode == "PREFERRED" || mode == "REQUIRED") {
+            return Ok(TlsConfig::clientWith(new TrustStore([])).withoutVerification());
+        }
+        var TrustStore roots = new TrustStore([]);
+        if (this.config.sslCa != "") {
+            match (File::readText(this.config.sslCa)) {
+                Ok(pem) => {
+                    match (TrustStore::fromPem(pem)) {
+                        Ok(r) => { roots = r; },
+                        Err(e) => { return Err(DbError::connection("ssl-ca: " + e.message())); },
+                    };
+                },
+                Err(e) => { return Err(DbError::connection("ssl-ca: " + e.message())); },
+            };
+        } else {
+            match (TrustStore::system()) {
+                Ok(r) => { roots = r; },
+                Err(e) => { return Err(DbError::connection(e.message())); },
+            };
+        }
+        TlsConfig config = TlsConfig::clientWith(roots);
+        if (mode == "VERIFY_CA") { return Ok(config.withoutNameCheck()); }
+        return Ok(config);
+    }
+
+    static fn authAnswer(string plugin, string password, Bytes salt): Bytes {
+        if (password == "") { return new Bytes(0); }
+        Bytes pw = Bytes::of(password);
+        if (plugin == "caching_sha2_password") {
+            // SHA256(pw) XOR SHA256(SHA256(SHA256(pw)) + salt)
+            Bytes one = Sha256::hash(pw);
+            Bytes two = Sha256::hash(one);
+            Bytes mix = Sha256::hash(Bytes::concat(two, salt));
+            return MySqlConnection::xor(one, mix);
+        }
+        // mysql_native_password: SHA1(pw) XOR SHA1(salt + SHA1(SHA1(pw)))
+        Bytes one = Sha1::hash(pw);
+        Bytes two = Sha1::hash(one);
+        Bytes mix = Sha1::hash(Bytes::concat(salt, two));
+        return MySqlConnection::xor(one, mix);
+    }
+
+    static fn xor(Bytes a, Bytes b): Bytes {
+        Bytes out = new Bytes(a.length());
+        var int i = 0;
+        while (i < a.length()) {
+            out.set(i, ((a.get(i) as int) ^ (b.get(i) as int)) as uint8);
+            i = i + 1;
+        }
+        return out;
+    }
+
+    // ---- prepared statements ----
+
+    fn prepared(Sql sql): Result<MySqlStatement, DbError> {
+        string text = sql.text();
+        MySqlStatement? known = this.statements.get(text);
+        if (known != null) { return Ok(known); }
+        if (this.statements.length() >= 256) { this.forgetStatements(); }
+        this.sequence = 0;
+        ByteBuffer p = new ByteBuffer();
+        p.push(22);
+        p.pushText(text);
+        try this.writePacket(p.toBytes());
+        Bytes answer = try this.readPacket();
+        if (answer.get(0) == 255) { return Err(MySqlConnection::errorOf(answer)); }
+        MySqlReader r = new MySqlReader(answer);
+        r.skip(1);
+        int id = r.u32();
+        int columnCount = r.u16();
+        int parameterCount = r.u16();
+        if (parameterCount > 0) { try this.readColumns(parameterCount); }
+        if (columnCount > 0) { try this.readColumns(columnCount); }
+        MySqlStatement s = new MySqlStatement(id, parameterCount);
+        this.statements.set(text, s);
+        return Ok(s);
+    }
+
+    fn forgetStatements(): void {
+        foreach (this.statements as text => s) {
+            this.sequence = 0;
+            ByteBuffer p = new ByteBuffer();
+            p.push(25);
+            MySqlConnection::putUint32(p, s.id);
+            match (this.writePacket(p.toBytes())) { Ok => {}, Err(ignored) => {}, };
+        }
+        this.statements.clear();
+    }
+
+    fn sendExecute(MySqlStatement s, Sql sql): Result<void, DbError> {
+        List<Value> values = sql.parameters();
+        if (values.length() != s.parameters) {
+            return Err(new DbError(0, "HY000", "the query has " + s.parameters.toString() + " placeholders but "
+                + values.length().toString() + " values"));
+        }
+        this.sequence = 0;
+        ByteBuffer p = new ByteBuffer();
+        p.push(23);
+        MySqlConnection::putUint32(p, s.id);
+        p.push(0);
+        MySqlConnection::putUint32(p, 1);
+        if (values.length() > 0) {
+            Bytes nulls = new Bytes((values.length() + 7) / 8);
+            foreach (values as i => v) {
+                if (v.isNull()) { nulls.set(i / 8, ((nulls.get(i / 8) as int) | (1 << (i % 8))) as uint8); }
+            }
+            p.pushBytes(nulls);
+            p.push(1);
+            foreach (values as v) {
+                p.push(MySqlConnection::typeOf(v) as uint8);
+                p.push(0);
+            }
+            foreach (values as v) { MySqlConnection::putValue(p, v); }
+        }
+        return this.writePacket(p.toBytes());
+    }
+
+    static fn typeOf(Value v): int {
+        match (v.kind()) {
+            ValueKind::INT => { return 8; },
+            ValueKind::FLOAT => { return 5; },
+            ValueKind::BOOL => { return 1; },
+            ValueKind::STRING => { return 253; },
+            ValueKind::BYTES => { return 252; },
+            ValueKind::DECIMAL => { return 246; },
+            ValueKind::DATE_TIME => { return 12; },
+            ValueKind::DATE => { return 10; },
+            _ => { return 6; },
+        };
+    }
+
+    static fn putValue(ByteBuffer p, Value v): void {
+        int? n = v.asInt();
+        if (n != null) {
+            MySqlConnection::putInt64(p, n);
+            return;
+        }
+        float? f = v.asFloat();
+        if (f != null) {
+            uint bits = Float::bits(f);
+            var int i = 0;
+            while (i < 8) {
+                p.push(((bits >> (i * 8)) & (255 as uint)) as uint8);
+                i = i + 1;
+            }
+            return;
+        }
+        bool? b = v.asBool();
+        if (b != null) {
+            if (b) { p.push(1); } else { p.push(0); }
+            return;
+        }
+        string? s = v.asString();
+        if (s != null) {
+            Bytes raw = Bytes::of(s);
+            MySqlConnection::putLengthInt(p, raw.length());
+            p.pushBytes(raw);
+            return;
+        }
+        Bytes? data = v.asBytes();
+        if (data != null) {
+            MySqlConnection::putLengthInt(p, data.length());
+            p.pushBytes(data);
+            return;
+        }
+        Decimal? d = v.asDecimal();
+        if (d != null) {
+            Bytes raw = Bytes::of(d.toString());
+            MySqlConnection::putLengthInt(p, raw.length());
+            p.pushBytes(raw);
+            return;
+        }
+        DateTime? t = v.asDateTime();
+        if (t != null) {
+            DateTime u = DateTime::fromTimestamp(t.timestamp()).plusNanos(t.nanosecond());
+            p.push(11);
+            MySqlConnection::putUint16(p, u.year());
+            p.push(u.month() as uint8);
+            p.push(u.day() as uint8);
+            p.push(u.hour() as uint8);
+            p.push(u.minute() as uint8);
+            p.push(u.second() as uint8);
+            MySqlConnection::putUint32(p, u.nanosecond() / 1000);
+            return;
+        }
+        Date? day = v.asDate();
+        if (day != null) {
+            p.push(4);
+            MySqlConnection::putUint16(p, day.year);
+            p.push(day.month as uint8);
+            p.push(day.day as uint8);
+        }
+    }
+
+    // ---- results ----
+
+    fn readColumns(int count): Result<List<MySqlColumn>, DbError> {
+        List<MySqlColumn> out = [];
+        var int i = 0;
+        while (i < count) {
+            Bytes p = try this.readPacket();
+            MySqlReader r = new MySqlReader(p);
+            r.lengthBytes();
+            r.lengthBytes();
+            string table = MySqlConnection::text(r.lengthBytes());
+            r.lengthBytes();
+            string name = MySqlConnection::text(r.lengthBytes());
+            r.lengthBytes();
+            r.lengthInt();
+            int charset = r.u16();
+            r.skip(4);
+            int type = r.byte();
+            int flags = r.u16();
+            out.push(new MySqlColumn(name, table, type, flags, charset));
+            i = i + 1;
+        }
+        if (count > 0) {
+            Bytes end = try this.readPacket();
+            if (!MySqlConnection::isEof(end)) { return Err(DbError::connection("the column list did not end as expected")); }
+        }
+        return Ok(out);
+    }
+
+    fn readTextRowsAway(): Result<void, DbError> {
+        while (true) {
+            Bytes p = try this.readPacket();
+            if (MySqlConnection::isEof(p)) { return Ok(); }
+            if (p.get(0) == 255) { return Err(MySqlConnection::errorOf(p)); }
+        }
+    }
+
+    static fn isEof(Bytes p): bool { return p.length() < 9 && p.get(0) == 254; }
+
+    static fn binaryRow(Bytes p, List<MySqlColumn> columns): Result<List<Value>, DbError> {
+        MySqlReader r = new MySqlReader(p);
+        r.skip(1);
+        Bytes nulls = r.take((columns.length() + 9) / 8);
+        List<Value> out = [];
+        foreach (columns as i => c) {
+            int bit = i + 2;
+            if ((((nulls.get(bit / 8) as int) >> (bit % 8)) & 1) == 1) {
+                out.push(Value::nullValue());
+                continue;
+            }
+            Value v = try MySqlConnection::binaryValue(r, c);
+            out.push(v);
+        }
+        return Ok(out);
+    }
+
+    static fn binaryValue(MySqlReader r, MySqlColumn c): Result<Value, DbError> {
+        int t = c.type;
+        bool unsigned = (c.flags & 32) != 0;
+        if (t == 1) {
+            int b = r.byte();
+            if (!unsigned && b > 127) { return Ok(Value::int(b - 256)); }
+            return Ok(Value::int(b));
+        }
+        if (t == 2 || t == 13) {
+            int v = r.u16();
+            if (!unsigned && t == 2 && v > 32767) { return Ok(Value::int(v - 65536)); }
+            return Ok(Value::int(v));
+        }
+        if (t == 3 || t == 9) {
+            int v = r.u32();
+            if (!unsigned && v > 2147483647) { return Ok(Value::int(v - 4294967296)); }
+            return Ok(Value::int(v));
+        }
+        if (t == 8) {
+            int v = r.i64();
+            if (unsigned && v < 0) {
+                return Err(new DbError(0, "22003", "the unsigned BIGINT in '" + c.name + "' is larger than an int can hold"));
+            }
+            return Ok(Value::int(v));
+        }
+        if (t == 4) { return Ok(Value::float(MySqlConnection::float32(r.u32()))); }
+        if (t == 5) { return Ok(Value::float(Float::fromBits(r.i64() as uint))); }
+        if (t == 0 || t == 246) {
+            string digits = MySqlConnection::text(r.lengthBytes());
+            match (Decimal::parse(digits)) {
+                Ok(d) => { return Ok(Value::decimal(d)); },
+                Err(e) => { return Ok(Value::string(digits)); },
+            };
+        }
+        if (t == 10 || t == 12 || t == 7) {
+            int length = r.byte();
+            if (length == 0) { return Ok(Value::nullValue()); }
+            int year = r.u16();
+            int month = r.byte();
+            int day = r.byte();
+            if (t == 10) { return Ok(Value::date(new Date(year, month, day))); }
+            var int hour = 0;
+            var int minute = 0;
+            var int second = 0;
+            var int micro = 0;
+            if (length >= 7) {
+                hour = r.byte();
+                minute = r.byte();
+                second = r.byte();
+            }
+            if (length >= 11) { micro = r.u32(); }
+            if (year == 0) { return Ok(Value::nullValue()); }
+            return Ok(Value::dateTime(DateTime::utc(year, month, day, hour, minute, second).plusNanos(micro * 1000)));
+        }
+        if (t == 11) {
+            int length = r.byte();
+            if (length == 0) { return Ok(Value::string("00:00:00")); }
+            bool negative = r.byte() == 1;
+            int days = r.u32();
+            int hour = r.byte();
+            int minute = r.byte();
+            int second = r.byte();
+            var string text = (days * 24 + hour).toString().padLeft(2, "0") + ":" + minute.toString().padLeft(2, "0") + ":"
+                + second.toString().padLeft(2, "0");
+            if (length >= 12) { text = text + "." + r.u32().toString().padLeft(6, "0"); }
+            if (negative) { text = "-" + text; }
+            return Ok(Value::string(text));
+        }
+        Bytes raw = r.lengthBytes();
+        if (c.charset == 63 || t == 16 || t == 255) { return Ok(Value::bytes(raw)); }
+        match (raw.toString()) {
+            Ok(s) => { return Ok(Value::string(s)); },
+            Err(e) => { return Ok(Value::bytes(raw)); },
+        };
+    }
+
+    // An IEEE single-precision number from its 32 bits, as a float.
+    static fn float32(int bits): float {
+        int sign = (bits >> 31) & 1;
+        int exponent = (bits >> 23) & 255;
+        int fraction = bits & 8388607;
+        var int doubleBits = 0;
+        if (exponent == 0 && fraction == 0) {
+            doubleBits = 0;
+        } else if (exponent == 255) {
+            doubleBits = (2047 << 52) | (fraction << 29);
+        } else if (exponent == 0) {
+            // A subnormal single: fraction · 2^-149.
+            var float value = (fraction as float);
+            var int k = 0;
+            while (k < 149) {
+                value = value / 2.0;
+                k = k + 1;
+            }
+            if (sign == 1) { return -value; }
+            return value;
+        } else {
+            doubleBits = ((exponent - 127 + 1023) << 52) | (fraction << 29);
+        }
+        float magnitude = Float::fromBits(doubleBits as uint);
+        if (sign == 1) { return -magnitude; }
+        return magnitude;
+    }
+
+    static fn errorOf(Bytes p): DbError {
+        MySqlReader r = new MySqlReader(p);
+        r.skip(1);
+        int code = r.u16();
+        var string state = "HY000";
+        if (!r.atEnd() && (p.get(3) as int) == 35) {
+            r.skip(1);
+            state = MySqlConnection::text(r.take(5));
+        }
+        return new DbError(code, state, MySqlConnection::text(r.take(r.remaining())));
+    }
+
+    static fn text(Bytes b): string {
+        match (b.toString()) {
+            Ok(t) => { return t; },
+            Err(e) => { return ""; },
+        };
+    }
+
+    // ---- packets ----
+
+    fn readPacket(): Result<Bytes, DbError> {
+        ByteBuffer all = new ByteBuffer();
+        while (true) {
+            Bytes head = try this.readExact(4);
+            int length = (head.get(0) as int) | ((head.get(1) as int) << 8) | ((head.get(2) as int) << 16);
+            this.sequence = ((head.get(3) as int) + 1) % 256;
+            Bytes body = try this.readExact(length);
+            all.pushBytes(body);
+            if (length < 16777215) { break; }
+        }
+        Bytes payload = all.toBytes();
+        if (payload.length() == 0) { return Err(this.broken("the server sent an empty packet")); }
+        return Ok(payload);
+    }
+
+    fn readExact(int count): Result<Bytes, DbError> {
+        Bytes out = new Bytes(count);
+        var int got = 0;
+        while (got < count) {
+            if (this.position == this.filled) {
+                match (this.stream.read(this.buffer, 0, this.buffer.length())) {
+                    Ok(n) => {
+                        if (n == 0) { return Err(this.broken("the server closed the connection")); }
+                        this.filled = n;
+                        this.position = 0;
+                    },
+                    Err(e) => { return Err(this.broken("reading from the server failed: " + e.message())); },
+                };
+            }
+            int take = Int::min(count - got, this.filled - this.position);
+            this.buffer.copyRange(this.position, take, out, got);
+            this.position = this.position + take;
+            got = got + take;
+        }
+        return Ok(out);
+    }
+
+    fn writePacket(Bytes payload): Result<void, DbError> {
+        Bytes framed = new Bytes(payload.length() + 4);
+        framed.set(0, (payload.length() & 255) as uint8);
+        framed.set(1, ((payload.length() >> 8) & 255) as uint8);
+        framed.set(2, ((payload.length() >> 16) & 255) as uint8);
+        framed.set(3, this.sequence as uint8);
+        payload.copyTo(framed, 4);
+        this.sequence = (this.sequence + 1) % 256;
+        match (this.stream.write(framed)) {
+            Ok => { return Ok(); },
+            Err(e) => { return Err(this.broken("writing to the server failed: " + e.message())); },
+        };
+    }
+
+    fn broken(string detail): DbError {
+        this.alive = false;
+        return DbError::connection(detail);
+    }
+
+    static fn putUint16(ByteBuffer b, int v): void {
+        b.push((v & 255) as uint8);
+        b.push(((v >> 8) & 255) as uint8);
+    }
+
+    static fn putUint32(ByteBuffer b, int v): void {
+        var int i = 0;
+        while (i < 4) {
+            b.push(((v >> (i * 8)) & 255) as uint8);
+            i = i + 1;
+        }
+    }
+
+    static fn putInt64(ByteBuffer b, int v): void {
+        Bytes eight = new Bytes(8);
+        eight.setInt64(0, v);
+        b.pushBytes(eight);
+    }
+
+    static fn putLengthInt(ByteBuffer b, int n): void {
+        if (n < 251) {
+            b.push(n as uint8);
+        } else if (n < 65536) {
+            b.push(252);
+            MySqlConnection::putUint16(b, n);
+        } else if (n < 16777216) {
+            b.push(253);
+            b.push((n & 255) as uint8);
+            b.push(((n >> 8) & 255) as uint8);
+            b.push(((n >> 16) & 255) as uint8);
+        } else {
+            b.push(254);
+            MySqlConnection::putInt64(b, n);
+        }
+    }
+}
