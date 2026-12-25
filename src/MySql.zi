@@ -17,7 +17,7 @@ public class MySql {
         MySqlConfig config = try MySqlConfig::parse(url);
         MySqlConnection first = try MySqlConnection::connect(config);
         first.close();
-        return Ok(new Db(fn() => MySql::connect(config), maxConnections));
+        return Ok(new Db(fn() => MySql::connect(config), maxConnections, "mysql"));
     }
 
     /// One connection outside any pool, for tools and tests.
