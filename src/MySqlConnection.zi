@@ -19,6 +19,8 @@ class MySqlConnection implements Connection {
     var int position = 0;
     var int sequence = 0;
     var bool alive = true;
+    // The largest packet taken: small until the login is done, then MySQL's own most.
+    var int packetLimit = 1048576;
     Map<string, MySqlStatement> statements = new Map<string, MySqlStatement>();
 
     constructor(TcpStream socket, MySqlConfig config) {
@@ -37,8 +39,14 @@ class MySqlConnection implements Connection {
         };
         if (opened == null) { return Err(DbError::connection("cannot connect to MySQL")); }
         MySqlConnection c = new MySqlConnection(opened, config);
+        // A server that says nothing must not hold the program for ever. A query afterwards may take as long as it takes.
+        opened.setTimeout(30000);
         match (c.handshake()) {
-            Ok => { return Ok(c); },
+            Ok => {
+                opened.setTimeout(0);
+                c.packetLimit = 1073741824;
+                return Ok(c);
+            },
             Err(e) => {
                 c.close();
                 return Err(e);
@@ -67,14 +75,7 @@ class MySqlConnection implements Connection {
         try this.writePacket(p.toBytes());
         Bytes answer = try this.readPacket();
         if (answer.get(0) == 255) { return Err(MySqlConnection::errorOf(answer)); }
-        if (answer.get(0) != 0) {
-            // A statement that gave rows: read and drop them.
-            MySqlReader r = new MySqlReader(answer);
-            int count = r.lengthInt();
-            try this.readColumns(count);
-            try this.readTextRowsAway();
-        }
-        return Ok();
+        return this.readPast(answer);
     }
 
     public fn query(Sql sql): Result<Rows, DbError> {
@@ -82,19 +83,31 @@ class MySqlConnection implements Connection {
         try this.sendExecute(s, sql);
         Bytes first = try this.readPacket();
         if (first.get(0) == 255) { return Err(MySqlConnection::errorOf(first)); }
-        if (first.get(0) == 0) { return Ok(new Rows([], [])); }
+        if (first.get(0) == 0) {
+            try this.readPast(first);
+            return Ok(new Rows([], []));
+        }
         MySqlReader r = new MySqlReader(first);
         List<MySqlColumn> columns = try this.readColumns(r.lengthInt());
         List<Column> heads = [];
         foreach (columns as c) { heads.push(c.column()); }
         List<Row> rows = [];
+        // A row that cannot be read is reported after the rest was read, or the rest would answer the next query.
+        var DbError? failed = null;
         while (true) {
             Bytes p = try this.readPacket();
-            if (MySqlConnection::isEof(p)) { break; }
+            if (MySqlConnection::isEof(p)) {
+                try this.readMore(p);
+                break;
+            }
             if (p.get(0) == 255) { return Err(MySqlConnection::errorOf(p)); }
-            List<Value> values = try MySqlConnection::binaryRow(p, columns);
-            rows.push(new Row(heads, values));
+            if (failed != null) { continue; }
+            match (MySqlConnection::binaryRow(p, columns)) {
+                Ok(values) => { rows.push(new Row(heads, values)); },
+                Err(e) => { failed = e; },
+            };
         }
+        if (failed != null) { return Err(failed); }
         return Ok(new Rows(heads, rows));
     }
 
@@ -108,16 +121,12 @@ class MySqlConnection implements Connection {
             r.skip(1);
             int affected = r.lengthInt();
             int lastId = r.lengthInt();
+            if (r.broke) { return Err(this.cutShort()); }
+            try this.readPast(first);
             return Ok(new Exec(affected, lastId));
         }
         // It gave rows after all: read past them.
-        MySqlReader r = new MySqlReader(first);
-        try this.readColumns(r.lengthInt());
-        while (true) {
-            Bytes p = try this.readPacket();
-            if (MySqlConnection::isEof(p)) { break; }
-            if (p.get(0) == 255) { return Err(MySqlConnection::errorOf(p)); }
-        }
+        try this.readPast(first);
         return Ok(new Exec(0, 0));
     }
 
@@ -147,6 +156,7 @@ class MySqlConnection implements Connection {
             scramble.pushRange(rest, 0, Int::min(12, rest.length()));
             if (!r.atEnd()) { plugin = r.nulText(); }
         }
+        if (r.broke || scramble.length() < 8) { return Err(this.broken("the server's greeting is cut short")); }
         // LONG_PASSWORD, FOUND_ROWS, LONG_FLAG, PROTOCOL_41, TRANSACTIONS, SECURE_CONNECTION, MULTI_RESULTS,
         // PLUGIN_AUTH, PLUGIN_AUTH_LENENC_CLIENT_DATA, and CONNECT_WITH_DB when a database is named.
         var int caps = 1 | 2 | 4 | 512 | 8192 | 32768 | 131072 | 524288 | 2097152;
@@ -213,6 +223,7 @@ class MySqlConnection implements Connection {
                 plugin = sw.nulText();
                 Bytes data = sw.take(sw.remaining());
                 salt = data.slice(0, Int::min(20, data.length()));
+                if (salt.length() == 0) { return Err(this.broken("the server asked for another login and sent nothing to do it with")); }
                 try this.writePacket(MySqlConnection::authAnswer(plugin, this.config.password, salt));
             } else if (head == 1 && p.length() >= 2 && plugin == "caching_sha2_password") {
                 int state = p.get(1) as int;
@@ -317,6 +328,7 @@ class MySqlConnection implements Connection {
         int id = r.u32();
         int columnCount = r.u16();
         int parameterCount = r.u16();
+        if (r.broke) { return Err(this.cutShort()); }
         if (parameterCount > 0) { try this.readColumns(parameterCount); }
         if (columnCount > 0) { try this.readColumns(columnCount); }
         MySqlStatement s = new MySqlStatement(id, parameterCount);
@@ -443,6 +455,7 @@ class MySqlConnection implements Connection {
     // ---- results ----
 
     fn readColumns(int count): Result<List<MySqlColumn>, DbError> {
+        if (count < 0 || count > 65535) { return Err(this.broken("the server announced an impossible number of columns")); }
         List<MySqlColumn> out = [];
         var int i = 0;
         while (i < count) {
@@ -459,6 +472,7 @@ class MySqlConnection implements Connection {
             r.skip(4);
             int type = r.byte();
             int flags = r.u16();
+            if (r.broke) { return Err(this.cutShort()); }
             out.push(new MySqlColumn(name, table, type, flags, charset));
             i = i + 1;
         }
@@ -469,12 +483,37 @@ class MySqlConnection implements Connection {
         return Ok(out);
     }
 
-    fn readTextRowsAway(): Result<void, DbError> {
+    // Reads what is left of an answer that began with first, which is nothing the caller keeps.
+    fn readPast(Bytes first): Result<void, DbError> {
+        if (first.get(0) == 0) {
+            // An OK packet; its status says whether another result follows.
+            MySqlReader ok = new MySqlReader(first);
+            ok.skip(1);
+            ok.lengthInt();
+            ok.lengthInt();
+            int status = ok.u16();
+            if ((status & 8) == 0) { return Ok(); }
+            return this.readResult();
+        }
+        MySqlReader r = new MySqlReader(first);
+        try this.readColumns(r.lengthInt());
         while (true) {
             Bytes p = try this.readPacket();
-            if (MySqlConnection::isEof(p)) { return Ok(); }
+            if (MySqlConnection::isEof(p)) { return this.readMore(p); }
             if (p.get(0) == 255) { return Err(MySqlConnection::errorOf(p)); }
         }
+    }
+
+    // After the end of a result set: a CALL sends more results, which must be read before the next command.
+    fn readMore(Bytes end): Result<void, DbError> {
+        if (end.length() < 5 || ((end.get(3) as int) & 8) == 0) { return Ok(); }
+        return this.readResult();
+    }
+
+    fn readResult(): Result<void, DbError> {
+        Bytes next = try this.readPacket();
+        if (next.get(0) == 255) { return Err(MySqlConnection::errorOf(next)); }
+        return this.readPast(next);
     }
 
     static fn isEof(Bytes p): bool { return p.length() < 9 && p.get(0) == 254; }
@@ -483,6 +522,7 @@ class MySqlConnection implements Connection {
         MySqlReader r = new MySqlReader(p);
         r.skip(1);
         Bytes nulls = r.take((columns.length() + 9) / 8);
+        if (r.broke) { return Err(DbError::connection("the server sent a row that is cut short")); }
         List<Value> out = [];
         foreach (columns as i => c) {
             int bit = i + 2;
@@ -491,6 +531,7 @@ class MySqlConnection implements Connection {
                 continue;
             }
             Value v = try MySqlConnection::binaryValue(r, c);
+            if (r.broke) { return Err(DbError::connection("the server sent a row that is cut short")); }
             out.push(v);
         }
         return Ok(out);
@@ -536,6 +577,7 @@ class MySqlConnection implements Connection {
             int year = r.u16();
             int month = r.byte();
             int day = r.byte();
+            if (month > 12 || day > 31) { return Err(DbError::connection("the server sent a date that does not exist")); }
             if (t == 10) { return Ok(Value::date(new Date(year, month, day))); }
             var int hour = 0;
             var int minute = 0;
@@ -627,6 +669,7 @@ class MySqlConnection implements Connection {
             Bytes head = try this.readExact(4);
             int length = (head.get(0) as int) | ((head.get(1) as int) << 8) | ((head.get(2) as int) << 16);
             this.sequence = ((head.get(3) as int) + 1) % 256;
+            if (all.length() + length > this.packetLimit) { return Err(this.broken("the server sent a packet that is too large")); }
             Bytes body = try this.readExact(length);
             all.pushBytes(body);
             if (length < 16777215) { break; }
@@ -672,8 +715,11 @@ class MySqlConnection implements Connection {
         };
     }
 
+    fn cutShort(): DbError { return this.broken("the server sent an answer that is cut short"); }
+
     fn broken(string detail): DbError {
         this.alive = false;
+        this.stream.close();
         return DbError::connection(detail);
     }
 

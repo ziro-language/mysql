@@ -1,0 +1,128 @@
+import MySql;
+import MySqlConfig;
+import Std.Db.{Connection, DbError, Rows};
+import Std.Io.ByteBuffer;
+import Std.Net.{NetError, TcpListener, TcpStream};
+import Std.Test.{assertEquals, fail};
+
+// What the client does with a server that answers wrongly. No MySQL server is needed: these tests are the server.
+
+fn bytes(List<int> of): Bytes {
+    Bytes out = new Bytes(of.length());
+    foreach (of as i => b) out.set(i, b as uint8);
+    return out;
+}
+
+fn packet(int sequence, Bytes payload): Bytes {
+    int n = payload.length();
+    return Bytes::concat(bytes([n & 255, (n >> 8) & 255, (n >> 16) & 255, sequence]), payload);
+}
+
+fn greeting(): Bytes {
+    ByteBuffer g = new ByteBuffer();
+    g.pushBytes(bytes([10]));
+    g.pushText("8.0.0\u{0}");
+    g.pushBytes(bytes([1, 0, 0, 0]));
+    g.pushText("12345678");
+    // filler, capabilities, character set, status, more capabilities, the scramble's length, ten unused
+    g.pushBytes(bytes([0, 0, 130, 45, 2, 0, 8, 0, 21, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+    g.pushText("123456789012\u{0}");
+    g.pushText("mysql_native_password\u{0}");
+    return g.toBytes();
+}
+
+fn loggedIn(): Bytes { return bytes([0, 0, 0, 2, 0, 0, 0]); }
+
+// Says hello, then answers what comes next with each of the answers in turn; an empty one ends the list.
+fn serve(TcpListener l, Bytes hello, Bytes first, Bytes second, Bytes third): Result<void, NetError> {
+    TcpStream s = try l.accept();
+    Bytes b = new Bytes(4096);
+    try s.write(hello);
+    foreach ([first, second, third] as answer) {
+        if (answer.length() == 0 || (try s.read(b, 0, 4096)) == 0) { break; }
+        try s.write(answer);
+    }
+    try s.read(b, 0, 4096);
+    s.close();
+    return Ok();
+}
+
+fn stub(TcpListener l, Bytes hello, Bytes first, Bytes second, Bytes third): void {
+    match (serve(l, hello, first, second, third)) { Ok => {}, Err(e) => {}, };
+}
+
+fn none(): Bytes { return new Bytes(0); }
+
+// What the client says when it opens the server and, after that works, asks one question.
+fn talk(int port, Bytes hello, Bytes first, Bytes second, Bytes third): Result<string> {
+    TcpListener l = try TcpListener::bind("127.0.0.1", port);
+    Job server = spawn stub(l, hello, first, second, third);
+    var string said = "answered";
+    match (MySql::connect(try MySqlConfig::parse("mysql://u@127.0.0.1:${port}/"))) {
+        Ok(c) => {
+            match (c.query("SELECT 1")) { Ok(rows) => {}, Err(e) => { said = e.message(); }, };
+        },
+        Err(e) => { said = e.message(); },
+    };
+    server.cancel();
+    l.close();
+    return Ok(said);
+}
+
+fn login(): Bytes { return packet(2, loggedIn()); }
+
+@Test
+fn aGreetingCutShortIsAnError(): Result<void> {
+    Bytes short = packet(0, bytes([10, 56, 0, 1]));
+    assertEquals("the server's greeting is cut short", try talk(27301, short, none(), none(), none()));
+    return Ok();
+}
+
+@Test
+fn anErrorCutShortIsAnError(): Result<void> {
+    // Nothing after the byte that says "this is an error".
+    string said = try talk(27302, packet(0, bytes([255])), none(), none(), none());
+    if (said == "answered") fail("accepted");
+    return Ok();
+}
+
+@Test
+fn aPacketTooLargeForALoginIsRefused(): Result<void> {
+    Bytes huge = bytes([255, 255, 255, 0]);
+    assertEquals("the server sent a packet that is too large", try talk(27303, huge, none(), none(), none()));
+    return Ok();
+}
+
+@Test
+fn aPreparedAnswerCutShortIsAnError(): Result<void> {
+    assertEquals("the server sent an answer that is cut short", try talk(27304, packet(0, greeting()), login(), packet(1, bytes([0, 1])), none()));
+    return Ok();
+}
+
+// The answer to PREPARE: statement 1, no columns, no parameters.
+fn prepared(): Bytes { return packet(1, bytes([0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])); }
+
+fn column(): Bytes {
+    // catalog, schema, table, original table, name, original name, then character set, length, type and flags
+    return bytes([3, 100, 101, 102, 0, 0, 0, 1, 110, 0, 12, 45, 0, 11, 0, 0, 0, 8, 0, 0, 0, 0, 0]);
+}
+
+fn end(): Bytes { return bytes([254, 0, 0, 2, 0]); }
+
+@Test
+fn aRowCutShortIsAnError(): Result<void> {
+    var Bytes result = Bytes::concat(packet(1, bytes([1])), packet(2, column()));
+    result = Bytes::concat(result, packet(3, end()));
+    // A row with one BIGINT of which three bytes came.
+    result = Bytes::concat(result, packet(4, bytes([0, 0, 1, 2, 3])));
+    result = Bytes::concat(result, packet(5, end()));
+    assertEquals("the server sent a row that is cut short", try talk(27305, packet(0, greeting()), login(), prepared(), result));
+    return Ok();
+}
+
+@Test
+fn aColumnCutShortIsAnError(): Result<void> {
+    Bytes result = Bytes::concat(packet(1, bytes([1])), packet(2, bytes([200, 1])));
+    assertEquals("the server sent an answer that is cut short", try talk(27306, packet(0, greeting()), login(), prepared(), result));
+    return Ok();
+}

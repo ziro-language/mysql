@@ -2,38 +2,52 @@
 class MySqlReader {
     Bytes data;
     var int at = 0;
+    public var bool broke = false;
 
     public constructor(Bytes data) { this.data = data; }
 
     public fn atEnd(): bool { return this.at >= this.data.length(); }
     public fn remaining(): int { return this.data.length() - this.at; }
-    public fn skip(int count): void { this.at = this.at + count; }
+    public fn skip(int count): void { if (this.has(count)) { this.at = this.at + count; } }
+
+    // Whether count more bytes are there. When not, the packet is cut short: broke says so and reads give zeros.
+    fn has(int count): bool {
+        if (count >= 0 && count <= this.remaining()) { return true; }
+        this.broke = true;
+        this.at = this.data.length();
+        return false;
+    }
 
     public fn byte(): int {
+        if (!this.has(1)) { return 0; }
         int b = this.data.get(this.at) as int;
         this.at = this.at + 1;
         return b;
     }
 
     public fn u16(): int {
+        if (!this.has(2)) { return 0; }
         int v = this.data.getUint16(this.at);
         this.at = this.at + 2;
         return v;
     }
 
     public fn u32(): int {
+        if (!this.has(4)) { return 0; }
         int v = this.data.getUint32(this.at);
         this.at = this.at + 4;
         return v;
     }
 
     public fn i64(): int {
+        if (!this.has(8)) { return 0; }
         int v = this.data.getInt64(this.at);
         this.at = this.at + 8;
         return v;
     }
 
     public fn take(int count): Bytes {
+        if (!this.has(count)) { return new Bytes(0); }
         Bytes b = this.data.slice(this.at, this.at + count);
         this.at = this.at + count;
         return b;
@@ -44,9 +58,8 @@ class MySqlReader {
         if (first < 251) { return first; }
         if (first == 252) { return this.u16(); }
         if (first == 253) {
-            int v = (this.data.get(this.at) as int) | ((this.data.get(this.at + 1) as int) << 8) | ((this.data.get(this.at + 2) as int) << 16);
-            this.at = this.at + 3;
-            return v;
+            int low = this.u16();
+            return low | (this.byte() << 16);
         }
         if (first == 254) { return this.i64(); }
         return 0;
@@ -58,7 +71,7 @@ class MySqlReader {
         int start = this.at;
         while (this.at < this.data.length() && this.data.get(this.at) != 0) { this.at = this.at + 1; }
         Bytes raw = this.data.slice(start, this.at);
-        this.at = this.at + 1;
+        if (this.at < this.data.length()) { this.at = this.at + 1; }
         match (raw.toString()) {
             Ok(t) => { return t; },
             Err(e) => { return ""; },

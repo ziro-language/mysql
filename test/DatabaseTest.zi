@@ -110,3 +110,29 @@ fn aWrongPasswordIsReportedAtOnce(): void {
         Err(e) => { assert(e.message() != ""); },
     };
 }
+
+// A row that cannot be read, or the extra results of a CALL, must not be left for the next query.
+@Test
+fn theNextQueryGetsItsOwnAnswer(): Result<void, Error> {
+    string? url = Process::env("MYSQL_URL");
+    if (url == null) return Ok();
+    Db db = try MySql::open(url, maxConnections: 1);
+    Exec a = try db.execute("DROP TABLE IF EXISTS zi_test_big");
+    Exec b = try db.execute("CREATE TABLE zi_test_big (n BIGINT UNSIGNED NOT NULL)");
+    Exec c = try db.execute("INSERT INTO zi_test_big VALUES (18446744073709551615), (2), (3)");
+    match (db.query("SELECT n FROM zi_test_big")) {
+        Ok(rows) => { fail("read a number too large for an int"); }
+        Err(e) => {}
+    }
+    assertEquals(1, (try db.query("SELECT 7")).length());
+    Exec d = try db.execute("DROP TABLE zi_test_big");
+
+    Exec e = try db.execute("DROP PROCEDURE IF EXISTS zi_test_two");
+    Exec f = try db.execute("CREATE PROCEDURE zi_test_two() BEGIN SELECT 1 AS n; SELECT 2 AS n; END");
+    assertEquals(1, (try db.query("CALL zi_test_two()")).length());
+    assertEquals(1, (try db.query("SELECT 7")).length());
+    Exec called = try db.execute("CALL zi_test_two()");
+    assertEquals(1, (try db.query("SELECT 7")).length());
+    Exec g = try db.execute("DROP PROCEDURE zi_test_two");
+    return Ok();
+}
