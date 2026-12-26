@@ -28,7 +28,7 @@ Values in `${...}` travel apart from the SQL, as parameters of a prepared statem
 
 ## The address
 
-`mysql://user:password@host:port/database?ssl-mode=...&ssl-ca=...`
+`mysql://user:password@host:port/database?ssl-mode=...&ssl-ca=...&timeout=...`
 
 The port is 3306 when left out. Write special characters in a name or password as `%40` and so on.
 
@@ -41,6 +41,8 @@ The port is 3306 when left out. Write special characters in a name or password a
 | `VERIFY_IDENTITY` | The same, and it must be for the host in the address. |
 
 For a server reached over the internet, use `VERIFY_IDENTITY`: the first three do not notice someone in between.
+
+`timeout` is how many seconds the server may stay silent during a query before it is an error: 600 when left out, `0` for no limit. The connection is closed then, but the server may go on with the query. Raise it for work that takes long, such as changing a large table.
 
 ## What it does
 

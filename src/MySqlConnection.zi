@@ -1,9 +1,9 @@
 import Std.Crypto.{Rsa, Sha1, Sha256, TrustStore};
 import Std.Db.{Column, Connection, DbError, Exec, Row, Rows, Sql};
 import Std.Io.{ByteBuffer, File};
-import Std.Net.{ByteStream, TcpStream};
+import Std.Net.{ByteStream, NetErrorKind, TcpStream};
 import Std.Reflect.{Value, ValueKind};
-import Std.Time.{Date, DateTime};
+import Std.Time.{Clock, Date, DateTime};
 import Std.Tls.{TlsConfig, TlsStream};
 
 // One connection speaking the MySQL client/server protocol. Every statement with values goes through a prepared
@@ -21,6 +21,8 @@ class MySqlConnection implements Connection {
     var bool alive = true;
     // The largest packet taken: small until the login is done, then MySQL's own most.
     var int packetLimit = 1048576;
+    // When the login must be over (Clock::millis; 0 once it is).
+    var int loginEnds = Clock::millis() + 30000;
     Map<string, MySqlStatement> statements = new Map<string, MySqlStatement>();
 
     constructor(TcpStream socket, MySqlConfig config) {
@@ -39,11 +41,10 @@ class MySqlConnection implements Connection {
         };
         if (opened == null) { return Err(DbError::connection("cannot connect to MySQL")); }
         MySqlConnection c = new MySqlConnection(opened, config);
-        // A server that says nothing must not hold the program for ever. A query afterwards may take as long as it takes.
-        opened.setTimeout(30000);
+        // A server that says nothing must not hold the program for ever: the whole login has 30 seconds.
         match (c.handshake()) {
             Ok => {
-                opened.setTimeout(0);
+                c.loginEnds = 0;
                 c.packetLimit = 1073741824;
                 return Ok(c);
             },
@@ -182,6 +183,7 @@ class MySqlConnection implements Connection {
             }
             try this.writePacket(request.toBytes());
             TlsConfig tls = try this.tlsConfig(mode);
+            try this.limit(0, 0);
             match (TlsStream::client(this.socket, this.config.host, tls)) {
                 Ok(t) => {
                     this.stream = t;
@@ -665,12 +667,17 @@ class MySqlConnection implements Connection {
 
     fn readPacket(): Result<Bytes, DbError> {
         ByteBuffer all = new ByteBuffer();
+        // The wait for a packet is the server's work on the query. Once a packet has begun, the rest is due.
+        var int begun = 0;
         while (true) {
-            Bytes head = try this.readExact(4);
+            if (begun == 0 && this.position == this.filled) { try this.receive(0, 0); }
+            if (this.filled - this.position < 4 && begun == 0) { begun = Clock::millis(); }
+            Bytes head = try this.readExact(4, begun, all.length());
             int length = (head.get(0) as int) | ((head.get(1) as int) << 8) | ((head.get(2) as int) << 16);
             this.sequence = ((head.get(3) as int) + 1) % 256;
             if (all.length() + length > this.packetLimit) { return Err(this.broken("the server sent a packet that is too large")); }
-            Bytes body = try this.readExact(length);
+            if (begun == 0 && (length == 16777215 || this.filled - this.position < length)) { begun = Clock::millis(); }
+            Bytes body = try this.readExact(length, begun, all.length());
             all.pushBytes(body);
             if (length < 16777215) { break; }
         }
@@ -679,26 +686,58 @@ class MySqlConnection implements Connection {
         return Ok(payload);
     }
 
-    fn readExact(int count): Result<Bytes, DbError> {
+    // before is how much of the packet came earlier.
+    fn readExact(int count, int begun, int before): Result<Bytes, DbError> {
         Bytes out = new Bytes(count);
         var int got = 0;
         while (got < count) {
-            if (this.position == this.filled) {
-                match (this.stream.read(this.buffer, 0, this.buffer.length())) {
-                    Ok(n) => {
-                        if (n == 0) { return Err(this.broken("the server closed the connection")); }
-                        this.filled = n;
-                        this.position = 0;
-                    },
-                    Err(e) => { return Err(this.broken("reading from the server failed: " + e.message())); },
-                };
-            }
+            if (this.position == this.filled) { try this.receive(begun, before + got); }
             int take = Int::min(count - got, this.filled - this.position);
             this.buffer.copyRange(this.position, take, out, got);
             this.position = this.position + take;
             got = got + take;
         }
         return Ok(out);
+    }
+
+    // Fills the buffer again.
+    fn receive(int begun, int got): Result<void, DbError> {
+        try this.limit(begun, got);
+        match (this.stream.read(this.buffer, 0, this.buffer.length())) {
+            Ok(n) => {
+                if (n == 0) { return Err(this.broken("the server closed the connection")); }
+                this.filled = n;
+                this.position = 0;
+                return Ok();
+            },
+            Err(e) => {
+                if (e.kind == NetErrorKind::TIMED_OUT) { return Err(this.late(begun)); }
+                return Err(this.broken("reading from the server failed: " + e.message()));
+            },
+        };
+    }
+
+    // Sets how long the next read may wait: what the login has left; for a packet that began, 30 seconds in all (less when
+    // the URL's timeout is) and one more for each 4 KB that came; or else the URL's timeout.
+    fn limit(int begun, int got): Result<void, DbError> {
+        var int left = this.config.timeout * 1000;
+        if (this.loginEnds > 0) {
+            left = this.loginEnds - Clock::millis();
+        } else if (begun > 0) {
+            var int most = 30000;
+            if (left > 0) { most = Int::min(most, left); }
+            left = begun + most + got / 4 - Clock::millis();
+        }
+        if (left <= 0 && (this.loginEnds > 0 || begun > 0)) { return Err(this.late(begun)); }
+        this.stream.setTimeout(left);
+        return Ok();
+    }
+
+    fn late(int begun): DbError {
+        if (this.loginEnds > 0) { return this.broken("the login took over 30 seconds"); }
+        if (begun > 0) { return this.broken("the server stopped in the middle of an answer"); }
+        return this.broken("the server said nothing for " + this.config.timeout.toString()
+            + " s, so the connection was closed; the query may still be running there (timeout= in the URL sets the limit)");
     }
 
     fn writePacket(Bytes payload): Result<void, DbError> {
@@ -709,6 +748,8 @@ class MySqlConnection implements Connection {
         framed.set(3, this.sequence as uint8);
         payload.copyTo(framed, 4);
         this.sequence = (this.sequence + 1) % 256;
+        // Room for a slow line, but not for a server that takes nothing.
+        this.stream.setTimeout(30000 + framed.length() / 4);
         match (this.stream.write(framed)) {
             Ok => { return Ok(); },
             Err(e) => { return Err(this.broken("writing to the server failed: " + e.message())); },

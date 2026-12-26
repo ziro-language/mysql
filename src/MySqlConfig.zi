@@ -14,8 +14,10 @@ public class MySqlConfig {
     public string sslMode;
     /// For VERIFY_CA and VERIFY_IDENTITY: a PEM file of the roots to trust (ssl-ca=), else the system's roots.
     public string sslCa;
+    /// How many seconds the server may stay silent while a query runs (timeout=, 600 when left out, 0 for no limit).
+    public int timeout;
 
-    public constructor(string host, int port, string user, string password, string database, string sslMode, string sslCa) {
+    public constructor(string host, int port, string user, string password, string database, string sslMode, string sslCa, int timeout = 600) {
         this.host = host;
         this.port = port;
         this.user = user;
@@ -23,6 +25,7 @@ public class MySqlConfig {
         this.database = database;
         this.sslMode = sslMode;
         this.sslCa = sslCa;
+        this.timeout = timeout;
     }
 
     public static fn parse(string url): Result<MySqlConfig, DbError> {
@@ -44,6 +47,7 @@ public class MySqlConfig {
         }
         var string sslMode = "PREFERRED";
         var string sslCa = "";
+        var int timeout = 600;
         int question = MySqlConfig::firstIndex(rest, 63);
         if (question >= 0) {
             foreach (rest.byteSlice(question + 1, rest.byteLength()).split("&") as pair) {
@@ -59,6 +63,12 @@ public class MySqlConfig {
                     sslMode = mode;
                 } else if (key == "ssl-ca") {
                     sslCa = value;
+                } else if (key == "timeout") {
+                    match (Int::parse(value)) {
+                        Ok(n) => { timeout = n; },
+                        Err(e) => { timeout = -1; },
+                    };
+                    if (timeout < 0 || timeout > 1000000) { return Err(DbError::connection("timeout must be a number of seconds, or 0 for no limit")); }
                 }
             }
             rest = rest.byteSlice(0, question);
@@ -80,7 +90,7 @@ public class MySqlConfig {
             };
         }
         if (host == "") { return Err(DbError::connection("the MySQL URL names no host")); }
-        return Ok(new MySqlConfig(host, port, user, password, database, sslMode, sslCa));
+        return Ok(new MySqlConfig(host, port, user, password, database, sslMode, sslCa, timeout));
     }
 
     static fn firstIndex(string s, int b): int {

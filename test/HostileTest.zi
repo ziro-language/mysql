@@ -3,6 +3,7 @@ import MySqlConfig;
 import Std.Db.{Connection, DbError, Rows};
 import Std.Io.ByteBuffer;
 import Std.Net.{NetError, TcpListener, TcpStream};
+import Std.Tasks.Tasks;
 import Std.Test.{assertEquals, fail};
 
 // What the client does with a server that answers wrongly. No MySQL server is needed: these tests are the server.
@@ -42,7 +43,8 @@ fn serve(TcpListener l, Bytes hello, Bytes first, Bytes second, Bytes third): Re
         if (answer.length() == 0 || (try s.read(b, 0, 4096)) == 0) { break; }
         try s.write(answer);
     }
-    try s.read(b, 0, 4096);
+    // Until the client hangs up.
+    while ((try s.read(b, 0, 4096)) > 0) {}
     s.close();
     return Ok();
 }
@@ -54,11 +56,11 @@ fn stub(TcpListener l, Bytes hello, Bytes first, Bytes second, Bytes third): voi
 fn none(): Bytes { return new Bytes(0); }
 
 // What the client says when it opens the server and, after that works, asks one question.
-fn talk(int port, Bytes hello, Bytes first, Bytes second, Bytes third): Result<string> {
+fn talk(int port, Bytes hello, Bytes first, Bytes second, Bytes third, string options = ""): Result<string> {
     TcpListener l = try TcpListener::bind("127.0.0.1", port);
     Job server = spawn stub(l, hello, first, second, third);
     var string said = "answered";
-    match (MySql::connect(try MySqlConfig::parse("mysql://u@127.0.0.1:${port}/"))) {
+    match (MySql::connect(try MySqlConfig::parse("mysql://u@127.0.0.1:${port}/${options}"))) {
         Ok(c) => {
             match (c.query("SELECT 1")) { Ok(rows) => {}, Err(e) => { said = e.message(); }, };
         },
@@ -124,5 +126,49 @@ fn aRowCutShortIsAnError(): Result<void> {
 fn aColumnCutShortIsAnError(): Result<void> {
     Bytes result = Bytes::concat(packet(1, bytes([1])), packet(2, bytes([200, 1])));
     assertEquals("the server sent an answer that is cut short", try talk(27306, packet(0, greeting()), login(), prepared(), result));
+    return Ok();
+}
+
+@Test
+fn aServerThatFallsSilentIsAnError(): Result<void> {
+    // It takes the query and says nothing.
+    string said = try talk(27307, packet(0, greeting()), login(), none(), none(), "?timeout=1");
+    assertEquals("the server said nothing for 1 s, so the connection was closed; the query may still be running there (timeout= in the URL sets the limit)", said);
+    // It begins an answer and stops.
+    string cut = try talk(27308, packet(0, greeting()), login(), bytes([50, 0, 0, 1, 0]), none(), "?timeout=1");
+    assertEquals("the server stopped in the middle of an answer", cut);
+    return Ok();
+}
+
+fn trickle(TcpListener l): Result<void, NetError> {
+    TcpStream s = try l.accept();
+    Bytes b = new Bytes(4096);
+    try s.write(packet(0, greeting()));
+    try s.read(b, 0, 4096);
+    try s.write(login());
+    try s.read(b, 0, 4096);
+    try s.write(bytes([255, 0, 0, 1]));
+    foreach (0..100 as i) {
+        Tasks::sleep(100);
+        try s.write(bytes([0]));
+    }
+    return Ok();
+}
+
+fn trickler(TcpListener l): void {
+    match (trickle(l)) { Ok => {}, Err(e) => {}, };
+}
+
+@Test
+fn anAnswerThatTricklesInIsAnError(): Result<void> {
+    TcpListener l = try TcpListener::bind("127.0.0.1", 27309);
+    Job server = spawn trickler(l);
+    Connection c = try MySql::connect(try MySqlConfig::parse("mysql://u@127.0.0.1:27309/?timeout=1"));
+    match (c.query("SELECT 1")) {
+        Ok(rows) => { fail("answered"); },
+        Err(e) => { assertEquals("the server stopped in the middle of an answer", e.message()); },
+    };
+    server.cancel();
+    l.close();
     return Ok();
 }

@@ -35,9 +35,11 @@ fn fillsInWhatIsLeftOut(): void {
     assertEquals("", c.password);
     assertEquals("", c.database);
     assertEquals("PREFERRED", c.sslMode);
+    assertEquals(600, c.timeout);
+    assertEquals(5, parsed("mysql://root@localhost?timeout=5").timeout);
 }
 
 @Test
 fn refusesWhatItCannotUse(): void {
-    foreach (["postgres://a@b/c", "mysql://a@b:x/c", "mysql://a@/c", "mysql://a@b/c?ssl-mode=maybe"] as url) assert(refusal(url) != "accepted", url);
+    foreach (["postgres://a@b/c", "mysql://a@b:x/c", "mysql://a@/c", "mysql://a@b/c?ssl-mode=maybe", "mysql://a@b/c?timeout=soon", "mysql://a@b/c?timeout=-1"] as url) assert(refusal(url) != "accepted", url);
 }
