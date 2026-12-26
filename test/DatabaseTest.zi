@@ -62,6 +62,11 @@ fn longTextSurvives(): Result<void, Error> {
         Exec e = try insert(db, "long", 1.00, text);
         List<Item> rows = try (try db.query("SELECT * FROM zi_test_items")).into<Item>();
         assertEquals(text, rows.get(0).note ?? "");
+        // Sizes around the steps in which a packet's room grows.
+        foreach ([16000, 16384, 65000, 1000003] as size) {
+            string long = "abcdefg".repeat(size / 7) + "z".repeat(size % 7);
+            assertEquals(long, (try db.query("SELECT ${long} AS t")).all().get(0).at(0).asString() ?? "");
+        }
         return Ok();
     });
 }

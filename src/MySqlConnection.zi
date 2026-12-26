@@ -688,11 +688,17 @@ class MySqlConnection implements Connection {
 
     // before is how much of the packet came earlier.
     fn readExact(int count, int begun, int before): Result<Bytes, DbError> {
-        Bytes out = new Bytes(count);
+        var Bytes out = new Bytes(Int::min(count, 16384));
         var int got = 0;
         while (got < count) {
             if (this.position == this.filled) { try this.receive(begun, before + got); }
-            int take = Int::min(count - got, this.filled - this.position);
+            if (got == out.length()) {
+                // It grows as the bytes come: the length is only the server's promise.
+                Bytes bigger = new Bytes(Int::min(count, Int::max(65536, got * 4)));
+                out.copyRange(0, got, bigger, 0);
+                out = bigger;
+            }
+            int take = Int::min(out.length() - got, this.filled - this.position);
             this.buffer.copyRange(this.position, take, out, got);
             this.position = this.position + take;
             got = got + take;
