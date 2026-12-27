@@ -1,6 +1,6 @@
 # mysql
 
-The MySQL and MariaDB driver for [Ziro](https://github.com/ziro-language/Zi-Lang), written in Ziro over the database's own protocol.
+The MySQL and MariaDB driver for [Ziro](https://github.com/ziro-language/Ziro), written in Ziro over the database's own protocol.
 
 ```
 zi add mysql
