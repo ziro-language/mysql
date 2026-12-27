@@ -666,15 +666,23 @@ class MySqlConnection implements Connection {
     // ---- packets ----
 
     fn readPacket(): Result<Bytes, DbError> {
+        if (this.position == this.filled) { try this.receive(0, 0); }
+        // Most packets are in the buffer already, whole: such a one is copied once.
+        int start = this.position + 4;
+        if (start <= this.filled) {
+            int size = this.lengthIn(this.buffer, start - 4);
+            if (size > 0 && size <= this.packetLimit && size <= this.filled - start && size < 16777215) {
+                this.position = start + size;
+                return Ok(this.buffer.slice(start, start + size));
+            }
+        }
         ByteBuffer all = new ByteBuffer();
         // The wait for a packet is the server's work on the query. Once a packet has begun, the rest is due.
         var int begun = 0;
         while (true) {
-            if (begun == 0 && this.position == this.filled) { try this.receive(0, 0); }
             if (this.filled - this.position < 4 && begun == 0) { begun = Clock::millis(); }
             Bytes head = try this.readExact(4, begun, all.length());
-            int length = (head.get(0) as int) | ((head.get(1) as int) << 8) | ((head.get(2) as int) << 16);
-            this.sequence = ((head.get(3) as int) + 1) % 256;
+            int length = this.lengthIn(head, 0);
             if (all.length() + length > this.packetLimit) { return Err(this.broken("the server sent a packet that is too large")); }
             if (begun == 0 && (length == 16777215 || this.filled - this.position < length)) { begun = Clock::millis(); }
             Bytes body = try this.readExact(length, begun, all.length());
@@ -684,6 +692,12 @@ class MySqlConnection implements Connection {
         Bytes payload = all.toBytes();
         if (payload.length() == 0) { return Err(this.broken("the server sent an empty packet")); }
         return Ok(payload);
+    }
+
+    // The four bytes before a packet are its length and its number; the answer to it has the next number.
+    fn lengthIn(Bytes from, int at): int {
+        this.sequence = ((from.get(at + 3) as int) + 1) % 256;
+        return (from.get(at) as int) | ((from.get(at + 1) as int) << 8) | ((from.get(at + 2) as int) << 16);
     }
 
     // before is how much of the packet came earlier.
