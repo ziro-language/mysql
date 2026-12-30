@@ -1,7 +1,7 @@
 import Std.Crypto.{Rsa, Sha1, Sha256, TrustStore};
 import Std.Db.{Column, Connection, DbError, Exec, Row, Rows, Sql};
 import Std.Io.{ByteBuffer, File};
-import Std.Net.{ByteStream, NetErrorKind, TcpStream};
+import Std.Net.{ByteStream, NetError, NetErrorKind, TcpStream};
 import Std.Reflect.{Value, ValueKind};
 import Std.Time.{Clock, Date, DateTime};
 import Std.Tls.{TlsConfig, TlsStream};
@@ -19,6 +19,8 @@ class MySqlConnection implements Connection {
     var int position = 0;
     var int sequence = 0;
     var bool alive = true;
+    // When something was last sent (Clock::millis).
+    var int used = Clock::millis();
     // The largest packet taken: small until the login is done, then MySQL's own most.
     var int packetLimit = 1048576;
     // When the login must be over (Clock::millis; 0 once it is).
@@ -55,7 +57,24 @@ class MySqlConnection implements Connection {
         };
     }
 
-    public fn isOpen(): bool { return this.alive; }
+    // The pool asks before it lends the connection. The server closes one that was idle for long (wait_timeout: 8 hours,
+    // with some hosts a minute), and the next query would find out by failing. An idle connection has nothing to say, so
+    // anything there is to read, its end included, means that it is over.
+    public fn isOpen(): bool {
+        if (!this.alive) { return false; }
+        if (Clock::millis() - this.used < 2000) { return true; }
+        this.used = Clock::millis();
+        this.socket.setTimeout(1);
+        Result<int, NetError> heard = this.socket.read(new Bytes(1), 0, 1);
+        this.socket.setTimeout(0);
+        match (heard) {
+            Ok(n) => { },
+            Err(e) => { if (e.kind == NetErrorKind::TIMED_OUT || e.kind == NetErrorKind::CANCELLED) { return true; } },
+        };
+        this.alive = false;
+        this.stream.close();
+        return false;
+    }
 
     public fn close(): void {
         if (this.alive) {
@@ -770,6 +789,7 @@ class MySqlConnection implements Connection {
         this.sequence = (this.sequence + 1) % 256;
         // Room for a slow line, but not for a server that takes nothing.
         this.stream.setTimeout(30000 + framed.length() / 4);
+        this.used = Clock::millis();
         match (this.stream.write(framed)) {
             Ok => { return Ok(); },
             Err(e) => { return Err(this.broken("writing to the server failed: " + e.message())); },

@@ -2,6 +2,7 @@ import MySql;
 import MySqlConfig;
 import Std.Db.{Connection, DbError, Rows};
 import Std.Io.ByteBuffer;
+import Std.Encoding.Hex;
 import Std.Net.{NetError, TcpListener, TcpStream};
 import Std.Tasks.Tasks;
 import Std.Test.{assertEquals, fail};
@@ -35,11 +36,11 @@ fn greeting(): Bytes {
 fn loggedIn(): Bytes { return bytes([0, 0, 0, 2, 0, 0, 0]); }
 
 // Says hello, then answers what comes next with each of the answers in turn; an empty one ends the list.
-fn serve(TcpListener l, Bytes hello, Bytes first, Bytes second, Bytes third): Result<void, NetError> {
+fn serve(TcpListener l, Bytes hello, List<Bytes> answers): Result<void, NetError> {
     TcpStream s = try l.accept();
     Bytes b = new Bytes(4096);
     try s.write(hello);
-    foreach ([first, second, third] as answer) {
+    foreach (answers as answer) {
         if (answer.length() == 0 || (try s.read(b, 0, 4096)) == 0) { break; }
         try s.write(answer);
     }
@@ -49,16 +50,19 @@ fn serve(TcpListener l, Bytes hello, Bytes first, Bytes second, Bytes third): Re
     return Ok();
 }
 
-fn stub(TcpListener l, Bytes hello, Bytes first, Bytes second, Bytes third): void {
-    match (serve(l, hello, first, second, third)) { Ok => {}, Err(e) => {}, };
+// In hex: a task gets only what cannot change, which a text is and Bytes are not.
+fn stub(TcpListener l, string hello, string first, string second, string third): void {
+    match (serve(l, unhex(hello), [unhex(first), unhex(second), unhex(third)])) { Ok => {}, Err(e) => {}, };
 }
+
+fn unhex(string text): Bytes { match (Hex::decode(text)) { Ok(b) => { return b; } Err(e) => { return new Bytes(0); } } }
 
 fn none(): Bytes { return new Bytes(0); }
 
 // What the client says when it opens the server and, after that works, asks one question.
 fn talk(int port, Bytes hello, Bytes first, Bytes second, Bytes third, string options = ""): Result<string> {
     TcpListener l = try TcpListener::bind("127.0.0.1", port);
-    Job server = spawn stub(l, hello, first, second, third);
+    Job server = spawn stub(l, Hex::encode(hello), Hex::encode(first), Hex::encode(second), Hex::encode(third));
     var string said = "answered";
     match (MySql::connect(try MySqlConfig::parse("mysql://u@127.0.0.1:${port}/${options}"))) {
         Ok(c) => {

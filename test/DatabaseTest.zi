@@ -1,7 +1,7 @@
 import MySql;
 import Std.Db.{Db, DbError, Exec, Rows, Tx};
 import Std.Process.Process;
-import Std.Tasks.Group;
+import Std.Tasks.{Group, Tasks};
 import Std.Test.{assert, assertEquals, fail};
 import Std.Time.DateTime;
 
@@ -139,5 +139,27 @@ fn theNextQueryGetsItsOwnAnswer(): Result<void, Error> {
     Exec called = try db.execute("CALL zi_test_two()");
     assertEquals(1, (try db.query("SELECT 7")).length());
     Exec g = try db.execute("DROP PROCEDURE zi_test_two");
+    return Ok();
+}
+
+fn number(Db db): Result<string, Error> {
+    foreach ((try db.query("SELECT CONNECTION_ID() AS id")).all() as row) return Ok(dumpText(row.get("id")));
+    return Ok("");
+}
+
+@Test
+fn aConnectionTheServerClosedIsReplaced(): Result<void, Error> {
+    string? url = Process::env("MYSQL_URL");
+    if (url == null) return Ok();
+    Db db = try MySql::open(url, maxConnections: 1);
+    string first = try number(db);
+    // The server closes it after a second without a word.
+    Exec set = try db.execute("SET SESSION wait_timeout = 1");
+    Tasks::sleep(3000);
+    string second = try number(db);
+    assert(first != second);
+    // One that is only idle stays.
+    Tasks::sleep(2500);
+    assertEquals(second, try number(db));
     return Ok();
 }

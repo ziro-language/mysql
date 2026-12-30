@@ -49,6 +49,7 @@ For a server reached over the internet, use `VERIFY_IDENTITY`: the first three d
 - Logins with `mysql_native_password` and `caching_sha2_password`.
 - Text is utf8mb4. `DATETIME` and `TIMESTAMP` are read and written as UTC.
 - `DECIMAL` becomes Ziro's `decimal`, exactly.
+- A connection that the server closed because it was idle (`wait_timeout`) is replaced before a query uses it.
 - Prepared statements are kept on each connection and used again.
 
 ## Permissions
